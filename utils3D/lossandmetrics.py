@@ -13,6 +13,7 @@ import matplotlib.pyplot as plt
 # 2D YOLO imports
 from utils.loss import smooth_BCE, FocalLoss
 from utils.torch_utils import is_parallel
+import torch.nn.functional as F
 
 # 3D YOLO imports
 
@@ -496,3 +497,50 @@ class SupConLossAdaptive(nn.Module):
 
         loss = -((mask * log_prob).sum(1)/mask.sum(1)).mean()
         return loss
+
+def binarize(T, nb_classes):
+    # T: LongTensor shape (B,), device arbitrary
+    return F.one_hot(T.long(), num_classes=nb_classes).float().to(T.device)
+
+    
+class AdaptiveProxyAnchor(torch.nn.Module):
+    def __init__(self, nb_classes, sz_embed, mrg = 0.1, alpha = 16):
+        torch.nn.Module.__init__(self)
+        # Proxy Anchor Initialization
+        self.proxies = torch.nn.Parameter(torch.randn(nb_classes, sz_embed).cuda())
+        nn.init.kaiming_normal_(self.proxies, mode='fan_out')
+
+        self.nb_classes = nb_classes
+        self.sz_embed = sz_embed
+        self.mrg = mrg
+        self.alpha = alpha
+        
+    def forward(self, X, T):
+        X = F.normalize(X, p=2, dim=-1, eps=1e-12) 
+        P = self.proxies
+        P_norm = F.normalize(P, dim=1)
+        cos = F.linear(X, P_norm)  # Calcluate cosine similarity
+        P_one_hot = binarize(T = T, nb_classes = self.nb_classes)
+        N_one_hot = 1 - P_one_hot
+    
+        ap = torch.clamp_min(- cos + 1 + self.mrg, min=0.)
+        an = torch.clamp_min(cos + self.mrg, min=0.)
+        delta_p = 1 - self.mrg
+        delta_n = self.mrg
+        pos_exp = torch.exp(-self.alpha * (cos - delta_p) * ap)
+        neg_exp = torch.exp(self.alpha * (cos + delta_n) * an)
+        #pos_exp = torch.exp(-self.alpha * (cos - self.mrg) * ap)
+        #neg_exp = torch.exp(self.alpha * (cos + self.mrg) * an)
+
+        with_pos_proxies = torch.nonzero(P_one_hot.sum(dim = 0) != 0).squeeze(dim = 1)   # The set of positive proxies of data in the batch
+        num_valid_proxies = len(with_pos_proxies)   # The number of positive proxies
+        
+        P_sim_sum = torch.where(P_one_hot == 1, pos_exp, torch.zeros_like(pos_exp)).sum(dim=0) 
+        N_sim_sum = torch.where(N_one_hot == 1, neg_exp, torch.zeros_like(neg_exp)).sum(dim=0)
+        
+        pos_term = torch.log(1 + P_sim_sum).sum() / num_valid_proxies
+        neg_term = torch.log(1 + N_sim_sum).sum() / self.nb_classes
+        loss = pos_term + neg_term     
+        
+        return loss
+

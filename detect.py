@@ -9,6 +9,7 @@ import os
 import sys
 from pathlib import Path
 import torch
+import torch.nn.functional as F
 
 # set path for local imports
 FILE = Path(__file__).resolve()
@@ -23,8 +24,10 @@ from utils.torch_utils import select_device
 
 # 3D YOLO imports
 from models3D.model import attempt_load
+from models3D.model import Model, attempt_load, ModelWithRoiEmbeddings
 from utils3D.datasets import LoadNiftis
 from utils3D.general import non_max_suppression, scale_coords, zxyzxy2zxydwh
+from utils3D.lossandmetrics import ComputeLossVF, SupConLossAdaptive, AdaptiveProxyAnchor
 
 
 # Configuration
@@ -64,13 +67,42 @@ def run(weights,  # model.pt path(s)
     check_suffix(w)  # check weights have acceptable (.pt) suffix
     stride, names = 64, [f'class{i}' for i in range(1000)]  # assign defaults
     
-    model = torch.jit.load(w) if 'torchscript' in w else attempt_load(weights, map_location=device)
+    #model = torch.jit.load(w) if 'torchscript' in w else attempt_load(weights, map_location=device)
+    ckpt = torch.load(w, map_location=device)
+    #ckpt = {k: v for k, v in ckpt["model"].items() if not k.startswith('center_loss.')}
+
+    model = ModelWithRoiEmbeddings(
+            cfg="models3D/yolo3Ds.yaml",
+            ch=1,
+            nc=1,
+            tap_ids=(0, 1, 3),          # e.g., backbone P3/P4 after C3
+            crop_size=(16, 32, 32),
+            embed_dim=256,
+            proj_dim=256,            # <-- embedding size that comes out of head
+            patch=(2,2,2),
+            pooling='mean'
+        ).to(device)
+
+    center_loss = SupConLossAdaptive(
+    temperature=0.07,
+    num_classes=2,                 # or your K
+    embedSize=256,            # must match your embedding size
+    ).to(device)
+    #center_loss = AdaptiveProxyAnchor(
+    #nb_classes=2,                 # or your K
+    #sz_embed=256,            # must match your embedding size
+    #).to(device)
+
+
+    # attach as submodule so DDP will all-reduce its grads
+    model.center_loss = center_loss
+    model.load_state_dict(ckpt["model"], strict=True)
     stride = int(model.stride.max())  # model stride
     names = model.module.names if hasattr(model, 'module') else model.names  # get class names
     if half:
         model.half()  # to FP16
     imgsz = check_img_size(imgsz, s=stride)[0]  # check image size - since cubic only need one index
-    
+    model.eval()
     # Dataloader
     dataset = LoadNiftis(source, img_size=imgsz, stride=stride)
     
@@ -126,20 +158,46 @@ def run(weights,  # model.pt path(s)
                     n = (det[:, -1] == c).sum()  # detections per class
                     s += f"{n} {names[int(c)]}{'s' * (n > 1)}, "  # add to string
                 
+                boxes_img = []
+                idx_filter = list(range(len(det)))
                 # testing since default run doesn't set save_txt=True
                 for *zxyzxy, conf, cls in reversed(det):
                     zxydwh = (zxyzxy2zxydwh(torch.tensor(zxyzxy).view(1, 6)) / gn).view(-1).tolist()  # normalized zxydwh
                     line = (cls, *zxydwh, conf)  # label format
                     print('\ncls z x y d w h conf')
                     print(('%g ' * len(line)).rstrip() % line)
-                    
+                    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+                    tensor = torch.tensor(zxydwh, dtype=torch.float32, device=device)
+                    #boxes_img.append(tensor)
+                if len(boxes_img):
+                    boxes_img = torch.stack(boxes_img, dim=0) 
+                    model._attach_hooks()
+                    model.enable_embeddings = True
+                    print(boxes_img.shape)
+                    _, (emb, idx) = model(img, boxes=boxes_img.unsqueeze(0), return_embeddings=True)
+                    #Z = F.normalize(emb, dim=1)
+                    #C = F.normalize(center_loss.centers, dim=1)
+                    Z = emb
+                    C = center_loss.centers
+                    sim = Z @ C.T
+                    print(sim.shape)
+                    print(sim)
+                    idx_filter = torch.nonzero(sim[:, 1] > 1.2, as_tuple=True)[0].tolist()
+
+                
+                
+                  
                 # Write results
+                #idx_set = set(idx_filter)
                 if save_txt:  # Write to file
-                    for *zxyzxy, conf, cls in reversed(det):
+                    for i, (*zxyzxy, conf, cls) in enumerate(reversed(det)):
+                        #if i not in idx_set:
+                        #    continue
                         zxydwh = (zxyzxy2zxydwh(torch.tensor(zxyzxy).view(1, 6)) / gn).view(-1).tolist()  # normalized zxydwh
                         line = (cls, *zxydwh, conf) if save_conf else (cls, *zxydwh)  # label format
                         with open(txt_path + '.txt', 'a') as f:
                             f.write(('%g ' * len(line)).rstrip() % line + '\n')
+                        c+=1
                             
     if save_txt: # or save_img:
         s = f"\n{len(list(save_dir.glob('labels/*.txt')))} labels saved to {save_dir / 'labels'}" if save_txt else ''
@@ -164,6 +222,7 @@ def parse_opt():
     parser.add_argument('--exist-ok', action='store_true', help='existing project/name ok, do not increment')
     parser.add_argument('--half', action='store_true', help='use FP16 half-precision inference')
     parser.add_argument('--norm', type=str, default='CT', help='normalization type, options: CT, MR, Other')
+    #parser.add_argument("--filter-proto", type=str, default="N", help="Perform contrastive filtering based on prototypes")
     opt = parser.parse_args()
     print_args(FILE.stem, opt)
     return opt

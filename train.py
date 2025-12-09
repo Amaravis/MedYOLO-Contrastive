@@ -39,7 +39,7 @@ from utils.plots import plot_evolve
 # 3D YOLO imports
 from models3D.model import Model, attempt_load, ModelWithRoiEmbeddings
 from utils3D.datasets import nifti_dataloader, normalize_CT, normalize_MR
-from utils3D.lossandmetrics import ComputeLossVF, SupConLossAdaptive
+from utils3D.lossandmetrics import ComputeLossVF, SupConLossAdaptive, AdaptiveProxyAnchor
 from utils3D.anchors import nifti_check_anchors
 from utils3D.general import check_dataset
 
@@ -174,6 +174,11 @@ def train(hyp, opt, device, callbacks):
     num_classes=2,                 # or your K
     embedSize=256,            # must match your embedding size
     ).to(device)
+
+    #center_loss = AdaptiveProxyAnchor(
+    #nb_classes=2,                 # or your K
+    #sz_embed=256,            # must match your embedding size
+    #).to(device)
 
     # attach as submodule so DDP will all-reduce its grads
     model.center_loss = center_loss
@@ -355,6 +360,7 @@ def train(hyp, opt, device, callbacks):
                     y = torch.stack([labels_list[bi][ri] for bi, ri in zip(b_ix, r_ix)]).to(device)
 
                     loss_ctr = center_loss(emb, y)
+                    print(f"{loss_ctr}")
                     loss = loss + 0.1 * loss_ctr
 
                 if RANK != -1:
@@ -417,8 +423,8 @@ def train(hyp, opt, device, callbacks):
             if (not nosave) or (final_epoch and not evolve):  # if save
                 ckpt = {'epoch': epoch,
                         'best_fitness': best_fitness,
-                        'model': deepcopy(de_parallel(model)).half(),
-                        'ema': deepcopy(ema.ema).half(),
+                        'model': de_parallel(model).state_dict(),
+                        'ema': None if ema is None or ema.ema is None else ema.ema.state_dict(),
                         'updates': ema.updates,
                         'optimizer': optimizer.state_dict()}
                 
