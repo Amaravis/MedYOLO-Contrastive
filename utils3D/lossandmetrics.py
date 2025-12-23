@@ -538,8 +538,8 @@ class AdaptiveProxyAnchor(torch.nn.Module):
         P_sim_sum = torch.where(P_one_hot == 1, pos_exp, torch.zeros_like(pos_exp)).sum(dim=0) 
         N_sim_sum = torch.where(N_one_hot == 1, neg_exp, torch.zeros_like(neg_exp)).sum(dim=0)
         
-        pos_term = torch.log(1 + P_sim_sum).sum() / num_valid_proxies
-        neg_term = torch.log(1 + N_sim_sum).sum() / self.nb_classes
+        pos_term = torch.log(1 + P_sim_sum).sum() #/ num_valid_proxies
+        neg_term = torch.log(1 + N_sim_sum).sum() #/ self.nb_classes
         loss = pos_term + neg_term     
         
         return loss

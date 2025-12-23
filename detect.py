@@ -80,22 +80,35 @@ def run(weights,  # model.pt path(s)
             embed_dim=256,
             proj_dim=256,            # <-- embedding size that comes out of head
             patch=(2,2,2),
-            pooling='mean'
+            pooling='mean',
+            head_names=("contrastive_head", "mimic_contrastive_head")
         ).to(device)
 
-    center_loss = SupConLossAdaptive(
-    temperature=0.07,
-    num_classes=2,                 # or your K
-    embedSize=256,            # must match your embedding size
-    ).to(device)
-    #center_loss = AdaptiveProxyAnchor(
-    #nb_classes=2,                 # or your K
-    #sz_embed=256,            # must match your embedding size
+    #center_loss = SupConLossAdaptive(
+    #temperature=0.07,
+    #num_classes=2,                 # or your K
+    #embedSize=256,            # must match your embedding size
     #).to(device)
+
+    #center_loss_mimic = SupConLossAdaptive(
+    #temperature=0.07,
+    #num_classes=2,                 # or your K
+    #embedSize=256,            # must match your embedding size
+    #).to(device)
+    center_loss = AdaptiveProxyAnchor(
+    nb_classes=2,                 # or your K
+    sz_embed=256,            # must match your embedding size
+    ).to(device)
+
+    center_loss_mimic = AdaptiveProxyAnchor(
+    nb_classes=2,                 # or your K
+    sz_embed=256,            # must match your embedding size
+    ).to(device)
 
 
     # attach as submodule so DDP will all-reduce its grads
     model.center_loss = center_loss
+    model.center_loss_mimic = center_loss_mimic
     model.load_state_dict(ckpt["model"], strict=True)
     stride = int(model.stride.max())  # model stride
     names = model.module.names if hasattr(model, 'module') else model.names  # get class names
@@ -173,26 +186,26 @@ def run(weights,  # model.pt path(s)
                     boxes_img = torch.stack(boxes_img, dim=0) 
                     model._attach_hooks()
                     model.enable_embeddings = True
-                    print(boxes_img.shape)
-                    _, (emb, idx) = model(img, boxes=boxes_img.unsqueeze(0), return_embeddings=True)
+                    #print(boxes_img.shape)
+                    _, (emb, idx) = model(img, boxes=boxes_img.unsqueeze(0), return_embeddings=True, head="mimic_contrastive_head")
                     #Z = F.normalize(emb, dim=1)
                     #C = F.normalize(center_loss.centers, dim=1)
                     Z = emb
-                    C = center_loss.centers
+                    C = center_loss_mimic.centers
                     sim = Z @ C.T
                     print(sim.shape)
                     print(sim)
-                    idx_filter = torch.nonzero(sim[:, 1] > 1.2, as_tuple=True)[0].tolist()
+                    idx_filter = torch.nonzero(sim[:, 1] > -0.1, as_tuple=True)[0].tolist()
 
                 
                 
                   
                 # Write results
-                #idx_set = set(idx_filter)
+                idx_set = set(idx_filter)
                 if save_txt:  # Write to file
                     for i, (*zxyzxy, conf, cls) in enumerate(reversed(det)):
-                        #if i not in idx_set:
-                        #    continue
+                        if i not in idx_set:
+                            continue
                         zxydwh = (zxyzxy2zxydwh(torch.tensor(zxyzxy).view(1, 6)) / gn).view(-1).tolist()  # normalized zxydwh
                         line = (cls, *zxydwh, conf) if save_conf else (cls, *zxydwh)  # label format
                         with open(txt_path + '.txt', 'a') as f:

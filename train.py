@@ -42,6 +42,7 @@ from utils3D.datasets import nifti_dataloader, normalize_CT, normalize_MR
 from utils3D.lossandmetrics import ComputeLossVF, SupConLossAdaptive, AdaptiveProxyAnchor
 from utils3D.anchors import nifti_check_anchors
 from utils3D.general import check_dataset
+from utils3D.general import non_max_suppression, scale_coords, zxyzxy2zxydwh
 
 import val
 
@@ -55,6 +56,104 @@ WORLD_SIZE = int(os.getenv('WORLD_SIZE', 1))
 default_size = 350 # edge length for testing, below 350 the model can't process the data
 default_epochs = 200
 default_batch = 8
+def bbox_iou_3d_zxydwh(boxes1, boxes2, eps=1e-7):
+    """
+    Vectorized 3D IoU for boxes in (zc, xc, yc, d, w, h) format.
+
+    Args:
+        boxes1: (N1, 6) tensor
+        boxes2: (N2, 6) tensor
+    Returns:
+        ious: (N1, N2) IoU matrix, ious[i,j] = IoU(boxes1[i], boxes2[j])
+    """
+    # boxes1: (N1, 6) -> (N1, 1, 6)
+    # boxes2: (N2, 6) -> (1, N2, 6)
+    b1 = boxes1.unsqueeze(1)  # (N1, 1, 6)
+    b2 = boxes2.unsqueeze(0)  # (1, N2, 6)
+
+    # centers and sizes
+    zc1, xc1, yc1, d1, w1, h1 = b1.unbind(-1)
+    zc2, xc2, yc2, d2, w2, h2 = b2.unbind(-1)
+
+    # corners for boxes1
+    b1_z1 = zc1 - d1 / 2
+    b1_z2 = zc1 + d1 / 2
+    b1_x1 = xc1 - w1 / 2
+    b1_x2 = xc1 + w1 / 2
+    b1_y1 = yc1 - h1 / 2
+    b1_y2 = yc1 + h1 / 2
+
+    # corners for boxes2
+    b2_z1 = zc2 - d2 / 2
+    b2_z2 = zc2 + d2 / 2
+    b2_x1 = xc2 - w2 / 2
+    b2_x2 = xc2 + w2 / 2
+    b2_y1 = yc2 - h2 / 2
+    b2_y2 = yc2 + h2 / 2
+
+    # intersection
+    inter_d = (torch.min(b1_z2, b2_z2) - torch.max(b1_z1, b2_z1)).clamp(min=0)
+    inter_w = (torch.min(b1_x2, b2_x2) - torch.max(b1_x1, b2_x1)).clamp(min=0)
+    inter_h = (torch.min(b1_y2, b2_y2) - torch.max(b1_y1, b2_y1)).clamp(min=0)
+    inter = inter_d * inter_w * inter_h  # (N1, N2)
+
+    # volumes
+    vol1 = (b1_z2 - b1_z1) * (b1_x2 - b1_x1) * (b1_y2 - b1_y1)  # (N1, 1)
+    vol2 = (b2_z2 - b2_z1) * (b2_x2 - b2_x1) * (b2_y2 - b2_y1)  # (1, N2)
+
+    union = vol1 + vol2 - inter + eps
+    iou = inter / union
+    return iou
+
+def mine_fp_boxes_from_preds(nms_pred, gt_boxes_list, vol_shape, iou_thr_fp=0.3,
+                             max_neg_per_img=16, device='cuda'):
+    """
+    nms_pred: list of length B, each det_b: (Nb, 7 or 8) [z1,x1,y1,z2,x2,y2, conf, cls]
+    gt_boxes_list: list of length B, each (Ri_pos, 6) in normalized zxydwh or zxy_dwh
+    returns:
+      neg_boxes_list: list[B] of (Ri_neg, 6) in normalized zxy_dwh (= z,x,y,d,w,h)
+      neg_labels_list: list[B] of (Ri_neg,) with 0 for negatives
+    """
+    neg_boxes_list = []
+    neg_labels_list = []
+
+    for b, det in enumerate(nms_pred):
+        if det is None or len(det) == 0:
+            neg_boxes_list.append(torch.zeros((0, 6), device=device))
+            neg_labels_list.append(torch.zeros((0,), dtype=torch.long, device=device))
+            continue
+
+        # 1) get predicted boxes in normalized zxydwh (same as val code)
+        # det: (Nb, 6+2) => first 6 are z1,x1,y1,z2,x2,y2
+        boxes_zxyzxy = det[:, :6]  # absolute voxel coords in network space
+        # convert to zxydwh and normalize
+        # you'll adapt this to your actual helper API
+        zxydwh = zxyzxy2zxydwh(boxes_zxyzxy)            # (Nb, 6) abs coords
+        D, H, W = vol_shape  # or use your gn
+        gn = torch.tensor([D, W, H, D, W, H], device=device)   # match your convention
+        zxydwh_norm = zxydwh / gn                            # (Nb, 6) in [0,1]
+
+        # 2) compute IoU with GT boxes to decide FPs
+        gt_boxes = gt_boxes_list[b]  # (Ri_pos, 6) normalized
+        if gt_boxes.numel() > 0:
+            # you’ll need a 3D IoU function that works with zxydwh or convert to corners
+            ious = bbox_iou_3d_zxydwh(zxydwh_norm, gt_boxes)  # (Nb, Ri_pos)
+            max_iou, _ = ious.max(dim=1)
+            fp_mask = max_iou < iou_thr_fp
+        else:
+            fp_mask = torch.ones(zxydwh_norm.size(0), dtype=torch.bool, device=device)
+
+        fp_boxes = zxydwh_norm[fp_mask]
+        # subsample if too many
+        if fp_boxes.size(0) > max_neg_per_img:
+            idx_sel = torch.randperm(fp_boxes.size(0), device=device)[:max_neg_per_img]
+            fp_boxes = fp_boxes[idx_sel]
+
+        neg_boxes_list.append(fp_boxes)
+        neg_labels_list.append(torch.zeros(fp_boxes.size(0), dtype=torch.long, device=device))
+
+    return neg_boxes_list, neg_labels_list
+
 
 def targets_to_boxes_list(targets: torch.Tensor, B: int):
     """
@@ -165,23 +264,37 @@ def train(hyp, opt, device, callbacks):
             embed_dim=256,
             proj_dim=256,            # <-- embedding size that comes out of head
             patch=(2,2,2),
-            pooling='mean'
+            pooling='mean',
+            head_names=("contrastive_head", "mimic_contrastive_head")
         ).to(device)
         
     use_roi_emb = isinstance(model, ModelWithRoiEmbeddings)
-    center_loss = SupConLossAdaptive(
-    temperature=0.07,
-    num_classes=2,                 # or your K
-    embedSize=256,            # must match your embedding size
+    #center_loss = SupConLossAdaptive(
+    #temperature=0.07,
+    #num_classes=2,                 # or your K
+    #embedSize=256,            # must match your embedding size
+    #).to(device)
+
+    #center_loss_mimic = SupConLossAdaptive(
+    #temperature=0.07,
+    #num_classes=2,                 # or your K
+    #embedSize=256,            # must match your embedding size
+    #).to(device)   
+
+    center_loss = AdaptiveProxyAnchor(
+    nb_classes=2,                 # or your K
+    sz_embed=256,            # must match your embedding size
     ).to(device)
 
-    #center_loss = AdaptiveProxyAnchor(
-    #nb_classes=2,                 # or your K
-    #sz_embed=256,            # must match your embedding size
-    #).to(device)
+    center_loss_mimic = AdaptiveProxyAnchor(
+    nb_classes=2,                 # or your K
+    sz_embed=256,            # must match your embedding size
+    ).to(device)
 
     # attach as submodule so DDP will all-reduce its grads
     model.center_loss = center_loss
+
+    model.center_loss_mimic = center_loss_mimic
     # loads from models folder
     with open(data, errors='ignore') as f:
         data_dict = yaml.safe_load(f)  # model dict
@@ -228,6 +341,12 @@ def train(hyp, opt, device, callbacks):
     center_lr_scale = 0.25  # tweak as you like
     optimizer.add_param_group({
         'params': model.center_loss.parameters(),
+        'weight_decay': 0.0,
+        'lr': hyp['lr0'] * center_lr_scale
+    })
+
+    optimizer.add_param_group({
+        'params': model.center_loss_mimic.parameters(),
         'weight_decay': 0.0,
         'lr': hyp['lr0'] * center_lr_scale
     })
@@ -300,7 +419,10 @@ def train(hyp, opt, device, callbacks):
     stopper = EarlyStopping(patience=opt.patience)
     compute_loss = ComputeLossVF(model)  # init Varifocal loss class
 
+    m_head = "contrastive_head"
+
     for epoch in range(epochs):  # epoch ------------------------------------------------------------------
+        m_head = "contrastive_head" if epoch < 2 else "mimic_contrastive_head"
         model.train()
         mloss = torch.zeros(3, device=device)  # mean losses
         if RANK != -1:
@@ -348,18 +470,73 @@ def train(hyp, opt, device, callbacks):
                     B = imgs.size(0)
                     pos_boxes_list  = targets_to_boxes_list(pos_targets.to(device), B)
                     pos_labels_list = targets_to_labels_list(pos_targets.to(device), B, pos_label=1)
-                    boxes_list, labels_list = merge_pos_neg_boxes_labels(pos_boxes_list, pos_labels_list,
+                    if m_head == "mimic_contrastive_head":
+                        model.eval()
+                        with torch.no_grad():
+                            preds_for_nms = model(imgs)[0]
+                        model.train()
+                        det_for_nms = preds_for_nms.detach()
+                        nms_pred = non_max_suppression(det_for_nms, conf_thres=0.25, iou_thres=0.45, classes=None, agnostic=False, multi_label=True, max_det=100)
+                        neg_boxes_list, neg_labels_list = mine_fp_boxes_from_preds(
+                                                                    nms_pred,
+                                                                    gt_boxes_list=pos_boxes_list,
+                                                                    vol_shape=imgs.shape[2:],
+                                                                    iou_thr_fp=0.45,
+                                                                    max_neg_per_img=16,
+                                                                    device=device,
+                                                                )
+                        #if len(neg_boxes_list)==0:
+                        #    boxes_list, labels_list = merge_pos_neg_boxes_labels(pos_boxes_list, pos_labels_list,
+                        #                                                neg_targets.to(device) if neg_targets is not None else None,
+                        #                                                B=B)
+                        #else:
+                        #print(len(neg_boxes_list))
+                        #print(neg_boxes_list[0].shape)
+                        boxes_list, labels_list = [], []
+                        for pb, pl, nbb, nl in zip(pos_boxes_list, pos_labels_list, neg_boxes_list, neg_labels_list):
+                            if nbb.numel() == 0:
+                                boxes_list.append(pb)
+                                labels_list.append(pl)
+                            elif pb.numel() == 0:
+                                boxes_list.append(nbb)
+                                labels_list.append(nl)
+                            else:
+                                boxes_list.append(torch.cat([pb, nbb], dim=0))
+                                labels_list.append(torch.cat([pl, nl], dim=0))
+                        
+                        #print(boxes_list[0].shape)
+                        
+                        
+                    else:
+                        boxes_list, labels_list = merge_pos_neg_boxes_labels(pos_boxes_list, pos_labels_list,
                                                                         neg_targets.to(device) if neg_targets is not None else None,
                                                                         B=B)
                     # Run the embedding branch by calling forward with boxes
-                    _, (emb, idx) = model(imgs, boxes=boxes_list, return_embeddings=True)
-
+            
+                    _, (emb, idx) = model(imgs, boxes=boxes_list, return_embeddings=True, head=m_head)
+                    #out = model(imgs, boxes=boxes_list, return_embeddings=True, head=m_head)
+                    #print(len(out))
                     # gather labels aligned to idx
-                    b_ix = idx[:, 0].tolist()
-                    r_ix = idx[:, 1].tolist()
-                    y = torch.stack([labels_list[bi][ri] for bi, ri in zip(b_ix, r_ix)]).to(device)
+                    #b_ix = idx[:, 0].tolist()
+                    #r_ix = idx[:, 1].tolist()
+                    #y = torch.stack([labels_list[bi][ri] for bi, ri in zip(b_ix, r_ix)]).to(device)
 
-                    loss_ctr = center_loss(emb, y)
+                    #if m_head == "mimic_contrastive_head":
+                    #    loss_ctr = center_loss_mimic(emb, y)
+                    #else:
+                    #    loss_ctr = center_loss(emb,y)
+                    if emb.numel() == 0 or idx.numel() == 0:
+                        print("no embeddings")
+                        loss_ctr = torch.tensor(0.0, device=device)
+                    else:
+                        b_ix = idx[:, 0].tolist()
+                        r_ix = idx[:, 1].tolist()
+                        y = torch.stack([labels_list[bi][ri] for bi, ri in zip(b_ix, r_ix)]).to(device)
+
+                        if m_head == "mimic_contrastive_head":
+                            loss_ctr = center_loss_mimic(emb, y)
+                        else:
+                            loss_ctr = center_loss(emb, y)
                     print(f"{loss_ctr}")
                     loss = loss + 0.1 * loss_ctr
 

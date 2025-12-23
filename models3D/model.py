@@ -474,7 +474,9 @@ class Model(nn.Module):
 
 class ModelWithRoiEmbeddings(Model):  # assume your base YOLO class is "Model"
     def __init__(self, *args, tap_ids=(0, 1, 3), embed_dim=256, proj_dim=256,
-                 crop_size=(16,32,32), patch=(2,2,2), pooling='mean', **kwargs):
+                 crop_size=(16,32,32), patch=(2,2,2), pooling='mean',
+                 head_names=("contrastive_head", "mimic_contrastive_head"), 
+                  **kwargs):
                      
         self.tap_ids = tuple(tap_ids)
         self._taps = None               # not a list yet; signals "embedding not ready"
@@ -499,14 +501,26 @@ class ModelWithRoiEmbeddings(Model):  # assume your base YOLO class is "Model"
                 raise RuntimeError(f"Cannot infer out_channels for layer {i}.")
             in_channels.append(oc)
 
-        self.roi_embed_head = ROIEmbedHead3D(
-            in_channels=in_channels,
-            crop_size=crop_size,
-            embed_dim=embed_dim,
-            patch=patch,
-            proj_dim=proj_dim,
-            pooling=pooling,
-        )
+        #self.roi_embed_head = ROIEmbedHead3D(
+        #    in_channels=in_channels,
+        #    crop_size=crop_size,
+        #    embed_dim=embed_dim,
+        #    patch=patch,
+        #    proj_dim=proj_dim,
+        #    pooling=pooling,
+        #)
+
+                # Multiple ROI heads sharing the same architecture but different weights
+        self.roi_embed_heads = nn.ModuleDict()
+        for name in head_names:
+            self.roi_embed_heads[name] = ROIEmbedHead3D(
+                in_channels=in_channels,
+                crop_size=crop_size,
+                embed_dim=embed_dim,
+                patch=patch,
+                proj_dim=proj_dim,
+                pooling=pooling,
+            )
 
         # Buffer for tapped activations
         self._taps = [None] * len(tap_ids)
@@ -541,7 +555,7 @@ class ModelWithRoiEmbeddings(Model):  # assume your base YOLO class is "Model"
             self._detach_hooks()
         return self
 
-    def forward(self, x, boxes=None, return_embeddings=None, *args, **kwargs):
+    def forward(self, x, boxes=None, return_embeddings=None, head: str = None, *args, **kwargs):
         """
         boxes: list[Tensor(Ri,6)] or Tensor(B,R,6) with normalized (zc,yc,xc,d,h,w) in [0,1]
         """
@@ -550,7 +564,7 @@ class ModelWithRoiEmbeddings(Model):  # assume your base YOLO class is "Model"
         if return_embeddings is None:
             return_embeddings = self.enable_embeddings
         
-        if (not return_embeddings) or (self.roi_embed_head is None) or (not isinstance(self._taps, list)):
+        if (not return_embeddings) or (self.roi_embed_heads is None) or (not isinstance(self._taps, list)):
             return det_out
 
         # If hooks not yet produced features (first pass), just return detector
@@ -561,7 +575,17 @@ class ModelWithRoiEmbeddings(Model):  # assume your base YOLO class is "Model"
         if boxes is None:
             return det_out
 
+        # Choose which head to use
+        if head is None:
+            # default: first key
+            head = next(iter(self.roi_embed_heads.keys()))
+        if head not in self.roi_embed_heads:
+            raise ValueError(f"Unknown ROI head '{head}'. "
+                             f"Available heads: {list(self.roi_embed_heads.keys())}")
+
         emb_out = None
+
+        roi_head = self.roi_embed_heads[head]
 
         if return_embeddings:
             feats = [t for t in self._taps]
@@ -569,7 +593,7 @@ class ModelWithRoiEmbeddings(Model):  # assume your base YOLO class is "Model"
                 raise RuntimeError("Tapped features not ready; ensure hooks cover executed layers.")
             if boxes is None:
                 raise ValueError("boxes must be provided (normalized GT boxes) to compute ROI embeddings.")
-            emb_out, idx = self.roi_embed_head(feats, boxes)
+            emb_out, idx = roi_head(feats, boxes)
             # You can also return idx if you need to map embeddings back to images/boxes.
             return det_out, (emb_out, idx)
 
